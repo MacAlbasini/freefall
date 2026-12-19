@@ -96,8 +96,10 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
     ev::AX_QUERY,
 ];
 
-/// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+/// Capabilities the Rust client implements. `voice.out` is announced only
+/// when a voice player was opened (see `ClientConfig::speak_voice`), because a
+/// client that cannot play audio must not be sent any.
+pub const CAPABILITIES: [&str; 4] = ["ax.query", "ax.elements", "live", "voice.out"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -430,6 +432,42 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+/// `live.state`: on/off, and whether the agent's voice (if any) goes to this
+/// client. The brain-to-client payloads are decoded here; the brain keeps its
+/// own copy in `brain.rs` for what it receives.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `live.activity`: who is talking now, and whether the agent's speech was
+/// cut short (the client drops what it has not played yet).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<bool>,
+}
+
+/// `live.start`: the client asks the brain to turn the live session on.
+/// `speak: true` asks it to send the agent's voice (`VoiceOut` frames).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak: Option<bool>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -441,6 +479,8 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -469,6 +509,8 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

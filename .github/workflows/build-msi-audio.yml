@@ -1,0 +1,41 @@
+name: msi (audio fork)
+
+# Builds the Windows MSI of this fork: the client with native Live-mode voice
+# (cpal: microphone in, spoken replies out). Same steps as release.yml's msi
+# job; the artifact is Freefall-windows-x64.msi.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  msi:
+    name: msi
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "1.98.1" --profile minimal --no-self-update
+          rustup default "1.98.1"
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          $version = "0.3.0"
+          clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
+          python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Freefall-$version-x64.msi"
+          if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item "clients/windows/packaging/out/Freefall-$version-x64.msi" out/Freefall-windows-x64.msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-msi
+          path: out/Freefall-windows-x64.msi
+          if-no-files-found: error
+          retention-days: 7

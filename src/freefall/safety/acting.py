@@ -69,6 +69,11 @@ def _try_lock(fd: int) -> bool:
             return False
         return True
     if msvcrt is not None:
+        # A byte-range lock on Windows needs the byte to exist before a second
+        # opener can conflict with it: an empty lock file would let two agents
+        # in at once.
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
         os.lseek(fd, 0, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)

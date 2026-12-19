@@ -13,3 +13,4 @@ serde_json.workspace = true
 tungstenite.workspace = true
 freefall-protocol.workspace = true
 getrandom.workspace = true
+cpal = "0.18.2"

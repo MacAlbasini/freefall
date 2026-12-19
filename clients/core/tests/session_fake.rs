@@ -1042,3 +1042,128 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn a_voice_capable_session_announces_live_and_plays_voice_frames() {
+    // With `speak_voice` the session asks for the two capabilities and the
+    // brain's VoiceOut frames reach the player. The fake backends keep the
+    // test off any sound card: only the queue is checked.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.speak_voice = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    let caps: Vec<String> = create["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(caps.contains(&"live".to_string()), "{caps:?}");
+    assert!(caps.contains(&"voice.out".to_string()), "{caps:?}");
+    // A voice frame is taken off the wire and handed to the player: with no
+    // player (this fake run never opens a device) the session says so once
+    // and stays usable.
+    let pcm: Vec<u8> = (0..480i16).flat_map(|_| 0i16.to_le_bytes()).collect();
+    brain.0.send_binary(media::encode(media::MediaKind::VoiceOut, 1.0, 1, &pcm)).unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert!(c.log.iter().any(|l| l.contains("no voice player")), "{:?}", c.log);
+    // live.start carries the spoken-reply request.
+    c.live_start(true).unwrap();
+    let start = brain.expect("live.start");
+    assert_eq!(start["speak"], json!(true));
+    // live.state off is handled and logged; live.activity interrupted flushes.
+    brain.say("live.state", json!({"on": true, "provider": "gemini-live:gemini-live-1", "audio_rate": 24000}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::LiveState(_))));
+    brain.say("live.activity", json!({"who": "agent", "active": false, "interrupted": true}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::LiveActivity(_))));
+    brain.say("live.state", json!({"on": false}));
+    assert!(matches!(c.pump(T).unwrap(), Some(BrainEvent::LiveState(_))));
+    assert!(c.log.iter().any(|l| l.starts_with("live.state on=")), "{:?}", c.log);
+}
+
+#[test]
+fn a_voice_player_takes_the_frames_the_brain_sends_and_flush_drops_them() {
+    // No sound card in a test: a device-less player (its queue and resampler
+    // are real) stands in for the default output.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.speak_voice = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let player = freefall_client_core::audio::VoicePlayer::silent_for_test(48_000, 1);
+    c.set_voice(player);
+    c.start(Duration::from_secs(1)).unwrap();
+    let _ = brain.expect("session.create");
+    // 480 samples of PCM16 at 24 kHz become 960 at 48 kHz in the queue.
+    let pcm: Vec<u8> = (0..480i16).flat_map(|_| 1000i16.to_le_bytes()).collect();
+    brain.0.send_binary(media::encode(media::MediaKind::VoiceOut, 1.0, 1, &pcm)).unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert_eq!(c.voice_queued_for_test(), 960);
+    // A screen frame sent the wrong way is not played.
+    brain.0.send_binary(media::encode(media::MediaKind::ScreenFrame, 1.0, 2, b"jpeg")).unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert_eq!(c.voice_queued_for_test(), 960);
+    // The brain interrupts the agent: what was not played is dropped.
+    brain.say("live.activity", json!({"who": "agent", "active": false, "interrupted": true}));
+    assert!(c.pump(T).unwrap().is_some());
+    assert_eq!(c.voice_queued_for_test(), 0);
+    // live.state off does the same.
+    brain.0.send_binary(media::encode(media::MediaKind::VoiceOut, 1.0, 3, &pcm)).unwrap();
+    assert!(c.pump(T).unwrap().is_none());
+    assert_eq!(c.voice_queued_for_test(), 960);
+    brain.say("live.state", json!({"on": false}));
+    assert!(c.pump(T).unwrap().is_some());
+    assert_eq!(c.voice_queued_for_test(), 0);
+}
+
+#[test]
+fn the_microphone_is_sent_as_audio_in_frames_for_the_live_model() {
+    // A device-less microphone: what the callback pushed becomes an AudioIn
+    // frame on the wire, PCM16 24 kHz mono, and nothing is sent when it is empty.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, _handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.speak_voice = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    let mut mic = freefall_client_core::audio::VoiceMic::silent_for_test(48_000, 1);
+    mic.push_for_test(&[100, 200, 300]);
+    c.set_mic(mic);
+    c.start(Duration::from_secs(1)).unwrap();
+    let _ = brain.expect("session.create");
+    assert!(c.capture_audio().unwrap());
+    match brain.0.recv(T).unwrap().unwrap() {
+        Incoming::Binary(b) => {
+            let (kind, _ts, seq, payload) = media::decode(&b).unwrap();
+            assert_eq!(kind, media::MediaKind::AudioIn);
+            assert_eq!(seq, 1);
+            assert_eq!(payload.len(), 6);
+            let first = i16::from_le_bytes([payload[0], payload[1]]);
+            assert_eq!(first, 100);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nothing new from the mic: no frame.
+    assert!(!c.capture_audio().unwrap());
+    assert!(brain.idle());
+    // A second push sends a new frame with the next sequence number.
+    c.mic_push_for_test(&[400]);
+    assert!(c.capture_audio().unwrap());
+    match brain.0.recv(T).unwrap().unwrap() {
+        Incoming::Binary(b) => {
+            let (kind, _ts, seq, payload) = media::decode(&b).unwrap();
+            assert_eq!(kind, media::MediaKind::AudioIn);
+            assert_eq!(seq, 2);
+            assert_eq!(payload.len(), 2);
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::audio::{VoiceMic, VoicePlayer};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -36,6 +37,9 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// The client can play the agent's voice: `live` and `voice.out` go in
+    /// `session.create`, and the run asks for `speak` on live start.
+    pub speak_voice: bool,
 }
 
 impl ClientConfig {
@@ -48,6 +52,7 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
+            speak_voice: false,
         }
     }
 }
@@ -151,6 +156,12 @@ pub struct Client<T: Transport> {
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+    /// The agent's voice, when this client can play it (`ClientConfig::speak_voice`).
+    voice: Option<VoicePlayer>,
+    /// The microphone, when this client sends the user's speech (live mode).
+    mic: Option<VoiceMic>,
+    /// Next sequence number for `AudioIn` frames (they have their own lane).
+    audio_seq: u32,
 }
 
 impl<T: Transport> Client<T> {
@@ -180,6 +191,9 @@ impl<T: Transport> Client<T> {
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
+            voice: None,
+            mic: None,
+            audio_seq: 0,
         }
     }
 
@@ -214,6 +228,10 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.speak_voice {
+            capabilities.push(CAPABILITIES[2].to_string()); // live
+            capabilities.push(CAPABILITIES[3].to_string()); // voice.out
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -287,6 +305,86 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Ask the brain to start the live session, and (with a voice player and
+    /// `speak`) to send the agent's voice back as `VoiceOut` frames.
+    pub fn live_start(&mut self, speak: bool) -> Result<(), String> {
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider: None,
+                speak: Some(speak),
+            },
+        )
+    }
+
+    /// Give the session a voice player. Only after this does it announce
+    /// `voice.out` and play what the brain sends.
+    pub fn set_voice(&mut self, voice: VoicePlayer) {
+        self.voice = Some(voice);
+    }
+
+    /// Give the session a microphone: `capture_audio` then sends what it
+    /// picked up as `AudioIn` frames (PCM16 24 kHz mono) for the live model.
+    pub fn set_mic(&mut self, mic: VoiceMic) {
+        self.mic = Some(mic);
+    }
+
+    /// Send the microphone's audio captured since the last call, as one
+    /// `AudioIn` frame when there is any. The live model's input lane: the
+    /// brain feeds it to `live.feed_audio` while a live session is on.
+    pub fn capture_audio(&mut self) -> Result<bool, String> {
+        let Some(mic) = self.mic.as_mut() else {
+            return Ok(false);
+        };
+        let pcm = mic.take_pcm16();
+        if pcm.is_empty() {
+            return Ok(false);
+        }
+        let mut bytes = Vec::with_capacity(pcm.len() * 2);
+        for sample in pcm {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.audio_seq += 1;
+        let seq = self.audio_seq;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), seq, &bytes))?;
+        Ok(true)
+    }
+
+    /// How many samples the voice player has waiting (a test view).
+    #[doc(hidden)]
+    pub fn voice_queued_for_test(&self) -> usize {
+        self.voice.as_ref().map(|v| v.queued()).unwrap_or(0)
+    }
+
+    /// Push samples into the microphone as its callback would (a test view).
+    #[doc(hidden)]
+    pub fn mic_push_for_test(&mut self, pcm: &[i16]) {
+        if let Some(m) = self.mic.as_mut() {
+            m.push_for_test(pcm);
+        }
+    }
+
+    /// A binary frame from the brain: only the agent's voice is for us.
+    /// Anything else (a screen frame the brain should never send back, a
+    /// short or unknown frame) is dropped; a malformed frame is noted once.
+    fn on_media(&mut self, frame: &[u8]) {
+        let (kind, _ts, _seq, payload) = match media::decode(frame) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.log.push(format!("media: {e}"));
+                return;
+            }
+        };
+        if kind != MediaKind::VoiceOut {
+            return;
+        }
+        match self.voice.as_mut() {
+            Some(v) => v.push_pcm16(payload),
+            None => self.log.push("media: voice frame with no voice player".into()),
+        }
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -398,7 +496,10 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                self.on_media(&frame);
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -459,6 +560,17 @@ impl<T: Transport> Client<T> {
                         frame,
                     },
                 )?;
+            }
+            BrainEvent::LiveState(l) => {
+                self.log.push(format!("live.state on={} provider={:?}", l.on, l.provider));
+                if !l.on && let Some(v) = self.voice.as_mut() {
+                    v.flush();
+                }
+            }
+            BrainEvent::LiveActivity(a) => {
+                if a.interrupted == Some(true) && let Some(v) = self.voice.as_mut() {
+                    v.flush();
+                }
             }
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }

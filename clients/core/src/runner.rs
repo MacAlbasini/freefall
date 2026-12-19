@@ -33,6 +33,9 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// Ask the brain to start live mode with spoken replies (`live.start
+    /// {speak: true}`) and play the `VoiceOut` frames it sends.
+    pub live_voice: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +47,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        live_voice: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,6 +60,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--live-voice" => a.live_voice = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -82,7 +87,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--live-voice]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -233,9 +238,28 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
+    cfg.speak_voice = a.live_voice;
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if a.live_voice {
+        // A machine with no output device keeps the session: it is told so
+        // once and the voice is simply absent.
+        match crate::audio::VoicePlayer::open() {
+            Ok(v) => {
+                output(format!("voice: default output, {}", v.describe()));
+                c.set_voice(v);
+            }
+            Err(e) => output(format!("voice: none ({e})")),
+        }
+        match crate::audio::VoiceMic::open() {
+            Ok(m) => {
+                output(format!("mic: default input, {}", m.describe()));
+                c.set_mic(m);
+            }
+            Err(e) => output(format!("mic: none ({e})")),
+        }
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -250,6 +274,9 @@ pub fn run_with_output(
     // Wayland, the screen-share dialog) is even opened.
     let Some(text) = &a.text else {
         output(NO_SCREEN_SENT.into());
+        if a.live_voice {
+            return wait_for_live(&mut c, Duration::from_secs(a.seconds), &mut output);
+        }
         return Ok(());
     };
     // Real runs: the user accepts the recipients before the first frame.
@@ -301,6 +328,56 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// Live mode with a voice: ask the brain to start it (`speak: true`) and
+/// stay in the pump until the budget ends, the user presses Esc twice, or
+/// the brain turns live mode off. The voice frames play as they arrive; the
+/// consent step for what is shared still comes before anything is sent.
+fn wait_for_live<T: Transport>(
+    c: &mut Client<T>,
+    budget: Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    c.live_start(true)?;
+    output("live: asked the brain to start live mode with spoken replies".into());
+    let start = Instant::now();
+    let mut live = true;
+    while start.elapsed() < budget {
+        c.poll_user()?;
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            return Ok(());
+        }
+        let sent = c.capture_audio()?;
+        match c.pump(Duration::from_millis(100))? {
+            Some(BrainEvent::LiveState(l)) => {
+                live = l.on;
+                output(format!(
+                    "live: {} provider={} rate={} mic={}",
+                    if l.on { "on" } else { "off" },
+                    l.provider.as_deref().unwrap_or("-"),
+                    l.audio_rate.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+                    if sent { "sending" } else { "idle" }
+                ));
+                let _ = sent;
+                if let Some(e) = &l.error {
+                    output(format!("live error: {e}"));
+                }
+                if !l.on {
+                    break;
+                }
+            }
+            Some(BrainEvent::Say(s)) => output(format!("say: {}", s.text)),
+            Some(BrainEvent::Error(e)) => output(format!("brain error {}: {}", e.code, e.message)),
+            _ => {}
+        }
+    }
+    let _ = live;
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    Ok(())
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
